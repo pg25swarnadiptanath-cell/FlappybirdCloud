@@ -1,24 +1,61 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+import { getAnalytics, isSupported as isAnalyticsSupported } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-analytics.js";
+import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
+import {
+  getFirestore,
+  collection,
+  doc,
+  query,
+  orderBy,
+  limit,
+  onSnapshot,
+  runTransaction,
+  serverTimestamp,
+} from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
+
 (() => {
   "use strict";
 
   // =========================================================================
-  // 1. Storage & Leaderboard Adapter (Local-only; ready for cloud swap later)
+  // 1. Firebase Initialization (Spark Plan Compatible)
+  // =========================================================================
+  const firebaseConfig = {
+    apiKey: "AIzaSyAYQt9DPSHX2BiHxAiqyFkQav2PqWBZCWI",
+    authDomain: "flappybird-c7bf7.firebaseapp.com",
+    projectId: "flappybird-c7bf7",
+    storageBucket: "flappybird-c7bf7.firebasestorage.app",
+    messagingSenderId: "724521245442",
+    appId: "1:724521245442:web:e0b050b8509a9afa2cc01b",
+    measurementId: "G-PZQSJ6JM4V",
+  };
+
+  let app = null;
+  let auth = null;
+  let db = null;
+
+  try {
+    app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
+    db = getFirestore(app);
+    isAnalyticsSupported()
+      .then((supported) => {
+        if (supported) getAnalytics(app);
+      })
+      .catch(() => {});
+  } catch (err) {
+    console.warn("Firebase initialization failed; running in offline mode:", err);
+  }
+
+  // =========================================================================
+  // 2. Local Preferences Storage (Nickname, Personal Best, Mute)
   // =========================================================================
   const STORAGE_KEYS = {
     NICKNAME: "flappy_arcade_nickname",
     BEST_SCORE: "flappy_arcade_best_score",
-    LEADERBOARD: "flappy_arcade_local_leaderboard",
     MUTED: "flappy_arcade_muted",
   };
 
-  const MAX_LEADERBOARD_ENTRIES = 10;
-
-  /**
-   * LocalStorage-backed repository.
-   * To add Firebase/cloud later, implement these same async-friendly methods
-   * in a CloudLeaderboardService and swap it in here.
-   */
-  const LocalStore = {
+  const LocalPrefs = {
     getNickname() {
       return (localStorage.getItem(STORAGE_KEYS.NICKNAME) || "").trim();
     },
@@ -45,38 +82,6 @@
     setMuted(muted) {
       localStorage.setItem(STORAGE_KEYS.MUTED, muted ? "1" : "0");
     },
-
-    getLeaderboard() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEYS.LEADERBOARD);
-        const parsed = raw ? JSON.parse(raw) : [];
-        return Array.isArray(parsed) ? parsed : [];
-      } catch {
-        return [];
-      }
-    },
-
-    submitScore(nickname, score, level) {
-      if (score <= 0) return this.getLeaderboard();
-      const board = this.getLeaderboard();
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        nickname: sanitizeNickname(nickname),
-        score,
-        level,
-        medal: getMedalForScore(score).id,
-        createdAt: new Date().toISOString(),
-      };
-      board.push(entry);
-      board.sort((a, b) => b.score - a.score || a.createdAt.localeCompare(b.createdAt));
-      const trimmed = board.slice(0, MAX_LEADERBOARD_ENTRIES);
-      localStorage.setItem(STORAGE_KEYS.LEADERBOARD, JSON.stringify(trimmed));
-      return { board: trimmed, latestId: entry.id };
-    },
-
-    clearLeaderboard() {
-      localStorage.removeItem(STORAGE_KEYS.LEADERBOARD);
-    },
   };
 
   function sanitizeNickname(raw) {
@@ -88,7 +93,125 @@
   }
 
   // =========================================================================
-  // 2. Retro Web Audio Synthesizer
+  // 3. Cloud Leaderboard & Anonymous Auth Service
+  // =========================================================================
+  const MAX_LEADERBOARD_ENTRIES = 10;
+
+  const cloudState = {
+    uid: null,
+    status: "OFFLINE", // "CLOUD" | "OFFLINE"
+    entries: [],
+    unsubscribeLeaderboard: null,
+  };
+
+  function setConnectionStatus(status) {
+    cloudState.status = status;
+    const isCloud = status === "CLOUD" && navigator.onLine;
+    const display = isCloud ? "CLOUD" : "OFFLINE";
+
+    els.connectionBadge.textContent = display;
+    els.connectionBadge.classList.toggle("cloud", isCloud);
+    els.connectionBadge.classList.toggle("offline", !isCloud);
+
+    els.leaderboardNote.textContent = isCloud
+      ? "Global Top 10 synced in real time via Cloud Firestore."
+      : "Offline mode — local gameplay active. Cloud leaderboard unavailable.";
+  }
+
+  function subscribeToGlobalLeaderboard() {
+    if (!db || cloudState.unsubscribeLeaderboard) return;
+
+    const topQuery = query(
+      collection(db, "leaderboard"),
+      orderBy("bestScore", "desc"),
+      limit(MAX_LEADERBOARD_ENTRIES)
+    );
+
+    cloudState.unsubscribeLeaderboard = onSnapshot(
+      topQuery,
+      (snapshot) => {
+        const list = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data();
+          list.push({
+            uid: docSnap.id,
+            playerName: typeof data.playerName === "string" ? data.playerName : "ACE_PILOT",
+            bestScore: typeof data.bestScore === "number" ? data.bestScore : 0,
+          });
+        });
+        cloudState.entries = list;
+        setConnectionStatus("CLOUD");
+        renderLeaderboard();
+      },
+      (err) => {
+        console.warn("Firestore leaderboard listener error:", err);
+        setConnectionStatus("OFFLINE");
+        renderLeaderboard();
+      }
+    );
+  }
+
+  async function submitNewBestToCloud(playerName, newBestScore) {
+    if (!db || !cloudState.uid || newBestScore <= 0) return;
+
+    const cleanName = sanitizeNickname(playerName);
+    const playerRef = doc(db, "leaderboard", cloudState.uid);
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(playerRef);
+        if (snap.exists()) {
+          const existingScore = snap.data().bestScore;
+          if (typeof existingScore === "number" && existingScore >= newBestScore) {
+            // Never overwrite with a lower or equal score
+            return;
+          }
+        }
+
+        tx.set(playerRef, {
+          playerName: cleanName,
+          bestScore: newBestScore,
+          updatedAt: serverTimestamp(),
+        });
+      });
+      setConnectionStatus("CLOUD");
+    } catch (err) {
+      console.warn("Failed to update cloud personal best:", err);
+      setConnectionStatus("OFFLINE");
+    }
+  }
+
+  function initCloudSession() {
+    if (!auth || !db) {
+      setConnectionStatus("OFFLINE");
+      return;
+    }
+
+    onAuthStateChanged(auth, (user) => {
+      if (user) {
+        cloudState.uid = user.uid;
+        subscribeToGlobalLeaderboard();
+      } else {
+        cloudState.uid = null;
+        signInAnonymously(auth).catch((err) => {
+          console.warn("Anonymous sign-in failed; continuing offline:", err);
+          setConnectionStatus("OFFLINE");
+        });
+      }
+    });
+
+    window.addEventListener("online", () => {
+      if (cloudState.uid) {
+        setConnectionStatus("CLOUD");
+      }
+    });
+    window.addEventListener("offline", () => {
+      setConnectionStatus("OFFLINE");
+    });
+  }
+
+  // =========================================================================
+  // 4. Retro Web Audio Synthesizer
   // =========================================================================
   class RetroSoundEngine {
     constructor(muted) {
@@ -158,7 +281,7 @@
   }
 
   // =========================================================================
-  // 3. Medals & Difficulty Curve
+  // 5. Medals & Difficulty Curve
   // =========================================================================
   const MEDALS = [
     { min: 50, id: "platinum", name: "PLATINUM", icon: "💎" },
@@ -175,19 +298,18 @@
   }
 
   function getDifficultyParams(score) {
-    // Level increases every 5 points, capped smoothly
     const level = Math.floor(score / 5) + 1;
     const progress = Math.min(score, 60) / 60;
     return {
       level,
-      pipeSpeed: 155 + progress * 95, // px/sec (155 -> 250)
-      pipeGap: 148 - progress * 34, // px (148 -> 114)
-      spawnInterval: 1.55 - progress * 0.42, // seconds (1.55 -> 1.13)
+      pipeSpeed: 155 + progress * 95,
+      pipeGap: 148 - progress * 34,
+      spawnInterval: 1.55 - progress * 0.42,
     };
   }
 
   // =========================================================================
-  // 4. DOM Elements
+  // 6. DOM Elements
   // =========================================================================
   const canvas = document.getElementById("gameCanvas");
   const ctx = canvas.getContext("2d");
@@ -222,12 +344,13 @@
     restartBtn: document.getElementById("restartBtn"),
     gameOverNicknameBtn: document.getElementById("gameOverNicknameBtn"),
 
+    connectionBadge: document.getElementById("connectionBadge"),
+    leaderboardNote: document.getElementById("leaderboardNote"),
     leaderboardList: document.getElementById("leaderboardList"),
-    clearLeaderboardBtn: document.getElementById("clearLeaderboardBtn"),
   };
 
   // =========================================================================
-  // 5. Game State & Constants
+  // 7. Game State & Constants
   // =========================================================================
   const GAME_W = canvas.width;
   const GAME_H = canvas.height;
@@ -251,13 +374,12 @@
     GAME_OVER: "GAME_OVER",
   };
 
-  const sound = new RetroSoundEngine(LocalStore.isMuted());
+  const sound = new RetroSoundEngine(LocalPrefs.isMuted());
 
   const game = {
     mode: STATE.NICKNAME,
-    nickname: LocalStore.getNickname(),
-    personalBest: LocalStore.getPersonalBest(),
-    latestLeaderboardId: null,
+    nickname: LocalPrefs.getNickname(),
+    personalBest: LocalPrefs.getPersonalBest(),
     score: 0,
     maxLevel: 1,
     bird: {
@@ -279,7 +401,7 @@
   };
 
   // =========================================================================
-  // 6. UI & Screen Management
+  // 8. UI & Screen Management
   // =========================================================================
   function updateMuteButton() {
     els.muteBtn.textContent = sound.muted ? "SFX: OFF" : "SFX: ON";
@@ -287,7 +409,7 @@
 
   function toggleMute() {
     sound.muted = !sound.muted;
-    LocalStore.setMuted(sound.muted);
+    LocalPrefs.setMuted(sound.muted);
     updateMuteButton();
   }
 
@@ -300,13 +422,16 @@
   }
 
   function renderLeaderboard() {
-    const entries = LocalStore.getLeaderboard();
+    const entries = cloudState.entries;
     els.leaderboardList.innerHTML = "";
 
     if (entries.length === 0) {
       const empty = document.createElement("li");
       empty.className = "lb-empty";
-      empty.textContent = "No local runs recorded yet. Take flight to set the first score!";
+      empty.textContent =
+        cloudState.status === "CLOUD"
+          ? "No cloud scores yet. Set a personal best to claim #1!"
+          : "Waiting for cloud leaderboard... You can still play locally!";
       els.leaderboardList.appendChild(empty);
       return;
     }
@@ -314,7 +439,7 @@
     entries.forEach((entry, index) => {
       const li = document.createElement("li");
       li.className = "lb-row";
-      if (game.latestLeaderboardId && entry.id === game.latestLeaderboardId) {
+      if (cloudState.uid && entry.uid === cloudState.uid) {
         li.classList.add("highlight");
       }
 
@@ -324,17 +449,17 @@
 
       const name = document.createElement("span");
       name.className = "lb-name";
-      name.textContent = entry.nickname;
+      name.textContent = entry.playerName;
 
       const medal = document.createElement("span");
       medal.className = "lb-medal";
-      const medalObj = getMedalForScore(entry.score);
+      const medalObj = getMedalForScore(entry.bestScore);
       medal.textContent = medalObj.id === "none" ? "" : medalObj.icon;
       medal.title = medalObj.name;
 
       const score = document.createElement("span");
       score.className = "lb-score";
-      score.textContent = String(entry.score);
+      score.textContent = String(entry.bestScore);
 
       li.append(rank, name, medal, score);
       els.leaderboardList.appendChild(li);
@@ -361,7 +486,7 @@
   }
 
   // =========================================================================
-  // 7. Gameplay Actions
+  // 9. Gameplay Actions
   // =========================================================================
   function resetWorld() {
     game.score = 0;
@@ -435,17 +560,12 @@
     const isNewBest = game.score > game.personalBest;
     if (isNewBest) {
       game.personalBest = game.score;
-      LocalStore.setPersonalBest(game.personalBest);
+      LocalPrefs.setPersonalBest(game.personalBest);
       sound.newBest();
-    }
-
-    if (game.score > 0) {
-      const result = LocalStore.submitScore(game.nickname, game.score, game.maxLevel);
-      game.latestLeaderboardId = result.latestId;
+      submitNewBestToCloud(game.nickname, game.personalBest);
     }
 
     syncIdentityUI();
-    renderLeaderboard();
 
     const medal = getMedalForScore(game.score);
     els.medalBadge.className = `medal-badge ${medal.id}`;
@@ -460,10 +580,9 @@
   }
 
   // =========================================================================
-  // 8. Update & Collision
+  // 10. Update & Collision
   // =========================================================================
   function update(dt) {
-    // Parallax background always drifts gently except on crash shake
     const bgSpeed = game.mode === STATE.PLAYING ? getDifficultyParams(game.score).pipeSpeed : 42;
     game.cloudOffset = (game.cloudOffset + bgSpeed * 0.15 * dt) % GAME_W;
     game.cityOffset = (game.cityOffset + bgSpeed * 0.32 * dt) % GAME_W;
@@ -483,7 +602,6 @@
       }
     }
 
-    // Update particles
     for (let i = game.particles.length - 1; i >= 0; i--) {
       const p = game.particles[i];
       p.x += p.vx * dt;
@@ -496,7 +614,6 @@
     }
 
     if (game.mode === STATE.START || game.mode === STATE.NICKNAME) {
-      // Gentle hover animation on start screen
       game.bird.wingPhase += dt * 10;
       game.bird.y = PLAYABLE_H * 0.44 + Math.sin(performance.now() / 240) * 8;
       game.bird.rotation = 0;
@@ -511,7 +628,6 @@
     game.maxLevel = Math.max(game.maxLevel, diff.level);
     els.hudLevel.textContent = `LVL ${diff.level}`;
 
-    // Bird physics
     game.bird.vy = Math.min(BIRD_PHYSICS.maxFallSpeed, game.bird.vy + BIRD_PHYSICS.gravity * dt);
     game.bird.y += game.bird.vy * dt;
     game.bird.wingPhase += dt * 16;
@@ -519,7 +635,6 @@
     const targetRot = Math.max(-0.48, Math.min(1.35, game.bird.vy / 380));
     game.bird.rotation += (targetRot - game.bird.rotation) * Math.min(1, dt * 12);
 
-    // Ceiling & ground check
     if (game.bird.y - BIRD_PHYSICS.radius < 0) {
       game.bird.y = BIRD_PHYSICS.radius;
       game.bird.vy = 0;
@@ -530,19 +645,16 @@
       return;
     }
 
-    // Spawn pipes
     game.spawnTimer -= dt;
     if (game.spawnTimer <= 0) {
       spawnPipe();
       game.spawnTimer = diff.spawnInterval;
     }
 
-    // Move pipes & check collisions
     for (let i = game.pipes.length - 1; i >= 0; i--) {
       const pipe = game.pipes[i];
       pipe.x -= diff.pipeSpeed * dt;
 
-      // Score check
       if (!pipe.passed && pipe.x + PIPE_WIDTH < BIRD_PHYSICS.x) {
         pipe.passed = true;
         game.score += 1;
@@ -557,7 +669,6 @@
         }
       }
 
-      // AABB vs Circle collision (slightly forgiving hitbox)
       const hitR = BIRD_PHYSICS.radius - 2;
       const inPipeX =
         BIRD_PHYSICS.x + hitR > pipe.x && BIRD_PHYSICS.x - hitR < pipe.x + PIPE_WIDTH;
@@ -578,7 +689,7 @@
   }
 
   // =========================================================================
-  // 9. Retro Canvas Rendering
+  // 11. Retro Canvas Rendering
   // =========================================================================
   function draw() {
     ctx.save();
@@ -588,7 +699,6 @@
       ctx.translate((Math.random() - 0.5) * mag * 2, (Math.random() - 0.5) * mag * 2);
     }
 
-    // Sky gradient
     const sky = ctx.createLinearGradient(0, 0, 0, PLAYABLE_H);
     sky.addColorStop(0, "#1c3b70");
     sky.addColorStop(0.65, "#3a7bd5");
@@ -596,7 +706,6 @@
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, GAME_W, PLAYABLE_H);
 
-    // Stars / retro sky pixels near top
     ctx.fillStyle = "rgba(255,255,255,0.45)";
     for (let i = 0; i < 14; i++) {
       const sx = (i * 67 + 23) % GAME_W;
@@ -604,18 +713,13 @@
       ctx.fillRect(sx, sy, 2, 2);
     }
 
-    // Parallax clouds
     drawClouds(game.cloudOffset);
-
-    // Parallax retro skyline
     drawSkyline(game.cityOffset);
 
-    // Pipes
     for (const pipe of game.pipes) {
       drawPipe(pipe);
     }
 
-    // Particles
     for (const p of game.particles) {
       ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
       ctx.fillStyle = p.color;
@@ -623,10 +727,7 @@
     }
     ctx.globalAlpha = 1;
 
-    // Ground
     drawGround(game.groundOffset);
-
-    // Bird
     drawBird();
 
     ctx.restore();
@@ -683,21 +784,16 @@
 
     const drawSegment = (x, y, w, h, capAtBottom) => {
       if (h <= 0) return;
-      // Main body
       ctx.fillStyle = "#2ecc51";
       ctx.fillRect(x, y, w, h);
-      // Highlight stripe
       ctx.fillStyle = "#7cf293";
       ctx.fillRect(x + 6, y, 8, h);
-      // Shadow stripe
       ctx.fillStyle = "#1b8a34";
       ctx.fillRect(x + w - 12, y, 12, h);
-      // Outline
       ctx.strokeStyle = "#0b2e13";
       ctx.lineWidth = 3;
       ctx.strokeRect(x, y, w, h);
 
-      // Pipe cap
       const capY = capAtBottom ? y + h - capH : y;
       ctx.fillStyle = "#36d95b";
       ctx.fillRect(x - capOverhang, capY, w + capOverhang * 2, capH);
@@ -714,24 +810,20 @@
   }
 
   function drawGround(offset) {
-    // Top grass trim
     ctx.fillStyle = "#4de96e";
     ctx.fillRect(0, PLAYABLE_H, GAME_W, 14);
 
-    // Diagonal retro stripes on trim
     ctx.fillStyle = "#28a745";
     for (let x = -24; x < GAME_W + 24; x += 24) {
       ctx.fillRect(Math.round(x - offset), PLAYABLE_H + 3, 12, 8);
     }
 
-    // Dirt base
     ctx.fillStyle = "#c89b54";
     ctx.fillRect(0, PLAYABLE_H + 14, GAME_W, GROUND_H - 14);
 
     ctx.fillStyle = "#a67b3b";
     ctx.fillRect(0, PLAYABLE_H + 14, GAME_W, 4);
 
-    // Border line
     ctx.fillStyle = "#0b2e13";
     ctx.fillRect(0, PLAYABLE_H, GAME_W, 3);
   }
@@ -741,31 +833,26 @@
     ctx.translate(BIRD_PHYSICS.x, game.bird.y);
     ctx.rotate(game.bird.rotation);
 
-    // Body (pixel-styled rounded square)
     ctx.fillStyle = "#ffd447";
     ctx.strokeStyle = "#141414";
     ctx.lineWidth = 3;
     ctx.fillRect(-15, -13, 30, 26);
     ctx.strokeRect(-15, -13, 30, 26);
 
-    // Belly highlight
     ctx.fillStyle = "#fff1a8";
     ctx.fillRect(-10, -10, 18, 6);
 
-    // Wing
     const wingY = Math.sin(game.bird.wingPhase) > 0 ? -2 : 3;
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(-11, wingY, 14, 9);
     ctx.strokeRect(-11, wingY, 14, 9);
 
-    // Eye
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(4, -9, 9, 9);
     ctx.strokeRect(4, -9, 9, 9);
     ctx.fillStyle = "#111111";
     ctx.fillRect(9, -6, 3, 4);
 
-    // Beak
     ctx.fillStyle = "#ff6b35";
     ctx.fillRect(12, 0, 10, 8);
     ctx.strokeRect(12, 0, 10, 8);
@@ -774,13 +861,13 @@
   }
 
   // =========================================================================
-  // 10. Main Loop & Input Handlers
+  // 12. Main Loop & Input Handlers
   // =========================================================================
   function loop(timestamp) {
     if (!game.lastFrameTime) game.lastFrameTime = timestamp;
     const rawDt = (timestamp - game.lastFrameTime) / 1000;
     game.lastFrameTime = timestamp;
-    const dt = Math.min(rawDt, 0.05); // Clamp dt on tab switch
+    const dt = Math.min(rawDt, 0.05);
 
     update(dt);
     draw();
@@ -793,20 +880,17 @@
     } else if (game.mode === STATE.START) {
       startRun();
     } else if (game.mode === STATE.GAME_OVER) {
-      // Brief 350ms guard so a frantic final tap doesn't skip the score card
       if (performance.now() - game.gameOverAt > 350) {
         startRun();
       }
     }
   }
 
-  // Canvas pointer (mouse + touch)
   canvas.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     handlePrimaryAction();
   });
 
-  // Keyboard controls
   window.addEventListener("keydown", (e) => {
     const activeTag = document.activeElement?.tagName;
     if (activeTag === "INPUT" || activeTag === "TEXTAREA") {
@@ -833,12 +917,11 @@
     }
   });
 
-  // UI Button Listeners
   els.muteBtn.addEventListener("click", toggleMute);
 
   els.nicknameForm.addEventListener("submit", (e) => {
     e.preventDefault();
-    game.nickname = LocalStore.setNickname(els.nicknameInput.value);
+    game.nickname = LocalPrefs.setNickname(els.nicknameInput.value);
     syncIdentityUI();
     showScreen(STATE.START);
   });
@@ -849,19 +932,14 @@
   els.changeNicknameBtn.addEventListener("click", () => showScreen(STATE.NICKNAME));
   els.gameOverNicknameBtn.addEventListener("click", () => showScreen(STATE.NICKNAME));
 
-  els.clearLeaderboardBtn.addEventListener("click", () => {
-    LocalStore.clearLeaderboard();
-    game.latestLeaderboardId = null;
-    renderLeaderboard();
-  });
-
   // =========================================================================
-  // 11. Bootstrap
+  // 13. Bootstrap
   // =========================================================================
   updateMuteButton();
   syncIdentityUI();
   renderLeaderboard();
   resetWorld();
+  initCloudSession();
 
   if (game.nickname) {
     showScreen(STATE.START);

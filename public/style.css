@@ -525,15 +525,24 @@ kbd {
   letter-spacing: 1.5px;
 }
 
-.local-badge {
+.status-badge {
   display: inline-block;
-  background: #332508;
-  color: var(--accent-gold);
-  border: 1px solid var(--accent-gold);
   font-size: 0.68rem;
   font-weight: 700;
   padding: 2px 6px;
   letter-spacing: 1px;
+}
+
+.status-badge.cloud {
+  background: #0a2e1b;
+  color: var(--accent-green);
+  border: 1px solid var(--accent-green);
+}
+
+.status-badge.offline {
+  background: #332508;
+  color: var(--accent-gold);
+  border: 1px solid var(--accent-gold);
 }
 
 .panel-note {

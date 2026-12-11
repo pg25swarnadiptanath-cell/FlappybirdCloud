@@ -1,6 +1,8 @@
 # Flappy Arcade (Retro Edition)
 
-A retro arcade Flappy Bird-style browser game built with **HTML5 Canvas**, **CSS**, and **vanilla JavaScript** (no frameworks, external game engines, or backend dependencies).
+A retro arcade Flappy Bird-style browser game built with **HTML5 Canvas**, **CSS**, and **vanilla JavaScript**, connected to **Firebase Anonymous Authentication** and **Cloud Firestore** for a shared real-time global leaderboard.
+
+**Live Website:** https://flappybird-c7bf7.web.app
 
 ## Features
 
@@ -15,7 +17,9 @@ A retro arcade Flappy Bird-style browser game built with **HTML5 Canvas**, **CSS
   - 🥇 **Gold:** 30+ points
   - 💎 **Platinum:** 50+ points
 - **Retro Sound Effects:** Synthesized 8-bit audio via the browser Web Audio API (flap, score, milestone, crash, new best) with an `SFX: ON / OFF` mute toggle.
-- **Local Leaderboard Panel:** Displays the top 10 runs saved locally on your device, clearly labeled **LOCAL ONLY**, with a `RESET` button.
+- **Shared Global Leaderboard (Real-Time):**
+  - Displays the top 10 players from Cloud Firestore (`leaderboard` collection) using a real-time `onSnapshot` listener.
+  - Shows a live **`CLOUD`** or **`OFFLINE`** connection status badge and seamlessly retains local gameplay if offline.
 
 ## Controls
 
@@ -26,30 +30,34 @@ A retro arcade Flappy Bird-style browser game built with **HTML5 Canvas**, **CSS
 | `Enter` | Start / Play Again from menu screens |
 | `M` | Toggle sound effects (mute/unmute) |
 
-## Architecture
+## Cloud Architecture
 
 ```text
 .
+├── .firebaserc        # Default Firebase project alias (flappybird-c7bf7)
+├── firebase.json      # Firebase configuration (Firestore rules & public dir)
+├── firestore.rules    # Strict Firestore security rules for /leaderboard/{userId}
 ├── .gitignore
 ├── README.md
 └── public/
-    ├── index.html   # Arcade cabinet markup, overlays (Nickname, Start, Game Over), and Leaderboard panel
-    ├── style.css    # Retro arcade styling, HUD, medal badges, and responsive layout
-    └── game.js      # Game loop, physics, Canvas renderer, Web Audio SFX, and LocalStore adapter
+    ├── index.html     # Arcade cabinet markup, overlays, HUD, and Global Leaderboard panel
+    ├── style.css      # Retro arcade styling, CLOUD/OFFLINE badges, and responsive layout
+    └── game.js        # Game loop, Canvas renderer, Web Audio SFX, Firebase Auth & Firestore
 ```
 
-### Cloud-Ready Storage Adapter
+### Firebase Integration Details
 
-All persistence in `public/game.js` is isolated behind the `LocalStore` object (`getNickname`, `setNickname`, `getPersonalBest`, `setPersonalBest`, `isMuted`, `setMuted`, `getLeaderboard`, `submitScore`, `clearLeaderboard`). This keeps the game loop and rendering decoupled so a cloud backend (such as Firebase) can be plugged in later without rewriting core gameplay.
-
-## Current `localStorage` Implementation
-
-Right now, all player data is stored **locally in the browser** via `localStorage`:
-
-- `flappy_arcade_nickname` — Saved pilot tag
-- `flappy_arcade_best_score` — Personal best score
-- `flappy_arcade_local_leaderboard` — JSON array of top 10 local runs (`id`, `nickname`, `score`, `level`, `medal`, `createdAt`)
-- `flappy_arcade_muted` — Sound mute preference (`"1"` or `"0"`)
+- **Authentication:** Uses **Firebase Anonymous Authentication** (`signInAnonymously`) so each player receives a persistent `uid` without a login wall.
+- **Firestore Schema (`/leaderboard/{uid}`):**
+  - Document ID: the authenticated player's `uid`
+  - Fields: `playerName` (string, 1–12 chars), `bestScore` (integer > 0), `updatedAt` (`serverTimestamp()`)
+- **Transaction-Safe Updates:** Cloud writes only trigger when the player beats their personal best, using `runTransaction` so a lower or equal score can never overwrite a higher score.
+- **Real-Time Listener:** Uses `onSnapshot` on `query(collection(db, "leaderboard"), orderBy("bestScore", "desc"), limit(10))` to push updates automatically without polling.
+- **Security Rules (`firestore.rules`):**
+  - Authenticated users can read the leaderboard.
+  - Users can only create or update their own `uid` document with valid field names/types, `updatedAt == request.time`, and strictly increasing `bestScore`.
+  - Deletions and all other paths are denied.
+- **Local Preferences (`localStorage`):** Pilot nickname (`flappy_arcade_nickname`), local personal best (`flappy_arcade_best_score`), and mute state (`flappy_arcade_muted`) are persisted locally for instant startup and offline play.
 
 ## Running Locally
 
@@ -60,3 +68,15 @@ npx serve public
 ```
 
 Then open the local URL shown in your terminal.
+
+## Deploying to Firebase (Spark Plan)
+
+1. Sign in to the Firebase CLI:
+   ```bash
+   firebase login
+   ```
+2. Deploy Firestore security rules and Firebase Hosting to `flappybird-c7bf7`:
+   ```bash
+   firebase deploy --only firestore:rules,hosting --project flappybird-c7bf7
+   ```
+3. Open the live site at https://flappybird-c7bf7.web.app.

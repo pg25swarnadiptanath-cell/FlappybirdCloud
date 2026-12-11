@@ -147,19 +147,16 @@
         </div>
       </section>
 
-      <!-- Local Leaderboard Panel -->
-      <aside class="leaderboard-panel" aria-label="Local Leaderboard">
+      <!-- Global Leaderboard Panel -->
+      <aside class="leaderboard-panel" aria-label="Global Leaderboard">
         <div class="panel-header">
           <div>
             <h2>LEADERBOARD</h2>
-            <span class="local-badge">LOCAL ONLY</span>
+            <span class="status-badge offline" id="connectionBadge">OFFLINE</span>
           </div>
-          <button type="button" class="arcade-btn tiny" id="clearLeaderboardBtn" title="Clear local scores">
-            RESET
-          </button>
         </div>
-        <p class="panel-note">
-          Scores are stored in <code>localStorage</code> on this device. Cloud sync is disabled.
+        <p class="panel-note" id="leaderboardNote">
+          Connecting to Cloud Firestore global top 10...
         </p>
 
         <ol class="leaderboard-list" id="leaderboardList">
@@ -181,6 +178,6 @@
     </main>
   </div>
 
-  <script src="game.js"></script>
+  <script type="module" src="game.js"></script>
 </body>
 </html>
