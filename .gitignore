@@ -1,0 +1,29 @@
+# Dependencies & package manager logs
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm/
+
+# Environment & credentials (never commit secrets)
+.env
+.env.*
+*.key
+*.pem
+*serviceAccount*.json
+
+# Firebase local cache & logs (for future integration)
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*.log
